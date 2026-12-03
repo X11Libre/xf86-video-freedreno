@@ -25,7 +25,6 @@
 #define MSM_ACCEL_H_
 
 #include "msm.h"
-#include "msm-accel-z1xx.h"
 
 #define ENABLE_EXA_TRACE                  0
 #define ENABLE_SW_FALLBACK_REPORTS        0

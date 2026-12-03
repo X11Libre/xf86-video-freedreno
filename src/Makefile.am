@@ -10,13 +10,10 @@ freedreno_drv_la_LIBADD = @XORG_LIBS@ @XATRACKER_LIBS@
 freedreno_drv_ladir = @moduledir@/drivers
 
 freedreno_drv_la_SOURCES = \
-	freedreno_z1xx.h \
 	drmmode_display.c \
 	msm-driver.c \
 	msm-accel.c \
 	msm-accel.h \
-	msm-accel-z1xx.c \
-	msm-accel-z1xx.h \
 	msm-exa.c \
 	msm-dri2.c \
 	msm-pixmap.c
