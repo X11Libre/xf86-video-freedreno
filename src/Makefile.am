@@ -2,7 +2,6 @@ AM_CFLAGS = \
 	@XORG_CFLAGS@ \
 	@XATRACKER_CFLAGS@ \
 	-Wall \
-	-I$(top_srcdir)/system-includes/ \
 	-I$(top_builddir)/
 
 freedreno_drv_la_LTLIBRARIES = freedreno_drv.la
@@ -10,16 +9,9 @@ freedreno_drv_la_LDFLAGS = -module -avoid-version
 freedreno_drv_la_LIBADD = @XORG_LIBS@ @XATRACKER_LIBS@
 freedreno_drv_ladir = @moduledir@/drivers
 
-# Additional includes needed for msm fbdev + kgsl backend:
-MSM_INCLUDES = \
-	../system-includes/linux/msm_kgsl.h \
-	../system-includes/linux/msm_mdp.h
-
 freedreno_drv_la_SOURCES = \
-	$(MSM_INCLUDES) \
 	freedreno_z1xx.h \
 	drmmode_display.c \
-	fbmode_display.c \
 	msm-driver.c \
 	msm-accel.c \
 	msm-accel.h \

@@ -13,7 +13,7 @@ freedreno \- X.Org driver for Adreno mobile GPUs
 .fi
 .SH DESCRIPTION
 .B freedreno
-is an open/free __xservername__ driver for Adreno mobile GPUs.  The driver supports either the drm/msm kernel driver (recommended) or kgsl+fbdev (for compatibility with android kernel).  In the former case, it supports xrandr, page flipping, hardware cursor, etc.
+is an open/free __xservername__ driver for Adreno mobile GPUs.  The driver uses the drm/msm kernel driver, and supports xrandr, page flipping, hardware cursor, etc.
 .SH SUPPORTED HARDWARE
 .B freedreno
 supports the z180, a22x, and a3xx mobile GPUs (as found in APQ8060, APQ8060A, APQ8064, APQ8x74, etc.)
@@ -42,21 +42,11 @@ Disable HW mouse cursor.
 .IP
 Default: Disabled
 .TP
-.BI "Option \*qSWRefresher\*q \*q" boolean \*q
-Enable SW Refresher.  Only applicable for fbdev/kgsl, unused for drm/msm.
-.IP
-Default: Enabled
-.TP
 .BI "Option \*qexamask\*q \*q" integer \*q
 Bitmask of enabled EXA functions: 1-Solid, 2-Copy, 4-Composite.
 Mostly intended for debugging.
 .IP
 Default: 7
-.TP
-.BI "Option \*qfb\*q \*q" string \*q
-Path to fbdev device file.  Required to use fbdev/kgsl, unused for drm/msm.
-.IP
-Default: none
 
 .SH OUTPUT CONFIGURATION
 The driver supports runtime configuration of detected outputs.  You can use the

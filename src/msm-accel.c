@@ -71,13 +71,6 @@ no_xa:
 #endif
 	if (!pMsm->pipe) {
 		INFO_MSG("no 2D pipe, falling back to software!");
-		if (pMsm->NoKMS) {
-			/* fbdev mode is lame.. we need a pipe, any pipe, to get a
-			 * bo for the scanout/fbdev buffer.  So just do this instead
-			 * of special casing the PrepareAccess stuff for scanout bo:
-			 */
-			pMsm->pipe = fd_pipe_new(pMsm->dev, FD_PIPE_3D);
-		}
 		softexa = TRUE;
 		goto out;
 	}

@@ -71,11 +71,9 @@
  */
 
 static const OptionInfoRec MSMOptions[] = {
-		{OPTION_FB, "fb", OPTV_STRING, {0}, FALSE},
 		{OPTION_NOACCEL, "NoAccel", OPTV_BOOLEAN, {0}, FALSE},
 		{OPTION_SWCURSOR, "SWCursor", OPTV_BOOLEAN, {0}, FALSE},
 		{OPTION_EXAMASK, "examask", OPTV_INTEGER, {0}, FALSE},
-		{OPTION_SWREFRESHER, "SWRefresher", OPTV_BOOLEAN, {0}, FALSE},
 		{OPTION_VSYNC, "DefaultVsync", OPTV_INTEGER, {0}, FALSE},
 		{OPTION_DEBUG, "Debug", OPTV_BOOLEAN, {0}, FALSE},
 		{-1, NULL, OPTV_NONE, {0}, FALSE}
@@ -144,14 +142,7 @@ MSMInitDRM(ScrnInfoPtr pScrn)
 
 	drmSetServerInfo(&drm_server_info);
 
-	pMsm->NoKMS = FALSE;
-
 	pMsm->drmFD = drmOpen("msm", NULL);
-
-	if (pMsm->drmFD < 0) {
-		pMsm->drmFD = drmOpen("kgsl", NULL);
-		pMsm->NoKMS = TRUE;
-	}
 
 	if (pMsm->drmFD < 0) {
 		xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
@@ -228,16 +219,9 @@ MSMPreInit(ScrnInfoPtr pScrn, int flags)
 		return FALSE;
 	}
 
-	if (pMsm->NoKMS) {
-		if (!fbmode_pre_init(pScrn)) {
-			ERROR_MSG("fbdev modesetting failed to initialize");
-			return FALSE;
-		}
-	} else {
-		if (!drmmode_pre_init(pScrn, pMsm->drmFD, pScrn->bitsPerPixel >> 3)) {
-			ERROR_MSG("Kernel modesetting failed to initialize");
-			return FALSE;
-		}
+	if (!drmmode_pre_init(pScrn, pMsm->drmFD, pScrn->bitsPerPixel >> 3)) {
+		ERROR_MSG("Kernel modesetting failed to initialize");
+		return FALSE;
 	}
 
 	xf86CollectOptions(pScrn, NULL);
@@ -261,9 +245,6 @@ MSMPreInit(ScrnInfoPtr pScrn, int flags)
 	/* SWCursor - default FALSE */
 	pMsm->HWCursor = !xf86ReturnOptValBool(pMsm->options, OPTION_SWCURSOR, FALSE);
 
-	/* SWRefresher - default TRUE */
-	pMsm->SWRefresher = xf86ReturnOptValBool(pMsm->options, OPTION_SWREFRESHER, TRUE);
-
 	if (xf86GetOptValULong(pMsm->options, OPTION_EXAMASK, &val))
 		pMsm->examask = val;
 	else
@@ -273,11 +254,6 @@ MSMPreInit(ScrnInfoPtr pScrn, int flags)
 	INFO_MSG("  NoAccel:     %d", pMsm->NoAccel);
 	INFO_MSG("  HWCursor:    %d", pMsm->HWCursor);
 	INFO_MSG("  examask:     %d", pMsm->examask);
-	if (pMsm->NoKMS) {
-		const char *fb = xf86GetOptValString(pMsm->options, OPTION_FB);
-		INFO_MSG("  fb:          %s", fb);
-		INFO_MSG("  SWRefresher: %d", pMsm->SWRefresher);
-	}
 	INFO_MSG("  Debug:       %d", msmDebug);
 
 	xf86PrintModes(pScrn);
@@ -359,11 +335,7 @@ MSMCloseScreen(ScreenPtr pScreen)
 		pScrn->vtSema = FALSE;
 	}
 
-	if (pMsm->NoKMS) {
-		fbmode_screen_fini(pScreen);
-	} else {
-		drmmode_screen_fini(pScreen);
-	}
+	drmmode_screen_fini(pScreen);
 
 	pScreen->BlockHandler = pMsm->BlockHandler;
 	pScreen->CloseScreen = pMsm->CloseScreen;
@@ -453,10 +425,7 @@ MSMScreenInit(ScreenPtr pScreen, int argc, char **argv)
 
 	/* Try to set up the HW cursor */
 	if (pMsm->HWCursor) {
-		if (pMsm->NoKMS)
-			pMsm->HWCursor = fbmode_cursor_init(pScreen);
-		else
-			pMsm->HWCursor = drmmode_cursor_init(pScreen);
+		pMsm->HWCursor = drmmode_cursor_init(pScreen);
 
 		if (!pMsm->HWCursor)
 			ERROR_MSG("Hardware cursor initialization failed");
@@ -485,16 +454,9 @@ MSMScreenInit(ScreenPtr pScreen, int argc, char **argv)
 		return FALSE;
 	}
 
-	if (pMsm->NoKMS) {
-		if (!fbmode_screen_init(pScreen)) {
-			ERROR_MSG("fbmode_screen_init failed");
-			return FALSE;
-		}
-	} else {
-		if (!drmmode_screen_init(pScreen)) {
-			ERROR_MSG("drmmode_screen_init failed");
-			return FALSE;
-		}
+	if (!drmmode_screen_init(pScreen)) {
+		ERROR_MSG("drmmode_screen_init failed");
+		return FALSE;
 	}
 
 	return TRUE;
@@ -514,21 +476,19 @@ static Bool
 MSMEnterVT(ScrnInfoPtr pScrn)
 {
 	MSMPtr pMsm = MSMPTR(pScrn);
+	int ret;
 
 	DEBUG_MSG("enter-vt");
 
-	if (!pMsm->NoKMS) {
-		int ret;
 #ifdef XF86_PDEV_SERVER_FD
-		if (!(pMsm->pEnt->location.type == BUS_PLATFORM &&
-			(pMsm->pEnt->location.id.plat->flags & XF86_PDEV_SERVER_FD)))
-			ret = 0;
-		else
+	if (!(pMsm->pEnt->location.type == BUS_PLATFORM &&
+		(pMsm->pEnt->location.id.plat->flags & XF86_PDEV_SERVER_FD)))
+		ret = 0;
+	else
 #endif
-		ret = drmSetMaster(pMsm->drmFD);
-		if (ret)
-			ERROR_MSG("Unable to get master: %s", strerror(errno));
-	}
+	ret = drmSetMaster(pMsm->drmFD);
+	if (ret)
+		ERROR_MSG("Unable to get master: %s", strerror(errno));
 
 	/* Set up the mode - this doesn't actually touch the hardware,
 	 * but it makes RandR all happy */
@@ -545,21 +505,19 @@ static void
 MSMLeaveVT(ScrnInfoPtr pScrn)
 {
 	MSMPtr pMsm = MSMPTR(pScrn);
+	int ret;
 
 	DEBUG_MSG("leave-vt");
 
-	if (!pMsm->NoKMS) {
-		int ret;
 #ifdef XF86_PDEV_SERVER_FD
-		if (!(pMsm->pEnt->location.type == BUS_PLATFORM &&
-			(pMsm->pEnt->location.id.plat->flags & XF86_PDEV_SERVER_FD)))
-			ret = 0;
-		else
+	if (!(pMsm->pEnt->location.type == BUS_PLATFORM &&
+		(pMsm->pEnt->location.id.plat->flags & XF86_PDEV_SERVER_FD)))
+		ret = 0;
+	else
 #endif
-		ret = drmDropMaster(pMsm->drmFD);
-		if (ret)
-			ERROR_MSG("Unable to drop master: %s", strerror(errno));
-	}
+	ret = drmDropMaster(pMsm->drmFD);
+	if (ret)
+		ERROR_MSG("Unable to drop master: %s", strerror(errno));
 }
 
 static void
@@ -620,33 +578,6 @@ MSMProbe(DriverPtr drv, int flags)
 		int entity, drmfd;
 
 		drmfd = drmOpen("msm", NULL);
-
-		if (drmfd < 0) {
-			const char *dev;
-			int fbdevfd;
-
-			xf86Msg(X_INFO, "No msm DRM/KMS, fallback to fbdev/kgsl\n");
-
-			/* ok, then legacy.. we need an fb too */
-			dev = xf86FindOptionValue(sections[i]->options, "fb");
-
-			xf86Msg(X_INFO, "Section %d - looking for %s\n", i, dev);
-
-			if (dev == NULL) {
-				xf86Msg(X_WARNING, "no device specified in section %d\n", i);
-				continue;
-			}
-
-			fbdevfd = open(dev, O_RDWR, 0);
-			if (fbdevfd < 0) {
-				xf86Msg(X_WARNING, "Could not open fbdev '%s': %s\n",
-						dev, strerror(errno));
-				continue;
-			}
-			close(fbdevfd);
-
-			drmfd = drmOpen("kgsl", NULL);
-		}
 
 		if (drmfd < 0) {
 			xf86Msg(X_WARNING, "Could not open drm: %s\n",
@@ -711,11 +642,6 @@ MSMDriverFunc(ScrnInfoPtr scrn, xorgDriverFuncOp op, void *data)
 static Bool probe_hw(struct xf86_platform_device *dev)
 {
 	int fd;
-
-	/* NOTE: for kgsl we still need config file to find fbdev device,
-	 * so it will always be probed through the old MSMProbe path.  So
-	 * only look for drm/msm here:
-	 */
 
 #if XF86_PDEV_SERVER_FD
 	if (dev && (dev->flags & XF86_PDEV_SERVER_FD)) {

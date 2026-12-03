@@ -591,16 +591,11 @@ MSMDRI2ScreenInit(ScreenPtr pScreen)
 	};
 	int minor = 1, major = 0;
 
-	if (pMsm->NoKMS) {
-		info.driverName      = "kgsl";
-		info.version         = 3;
-	} else {
-		info.driverName      = "msm";
-		info.version         = 6;
-		info.ScheduleSwap    = MSMDRI2ScheduleSwap;
-		info.ScheduleWaitMSC = MSMDRI2ScheduleWaitMSC;
-		info.GetMSC          = MSMDRI2GetMSC;
-	}
+	info.driverName      = "msm";
+	info.version         = 6;
+	info.ScheduleSwap    = MSMDRI2ScheduleSwap;
+	info.ScheduleWaitMSC = MSMDRI2ScheduleWaitMSC;
+	info.GetMSC          = MSMDRI2GetMSC;
 
 	if (xf86LoaderCheckSymbol("DRI2Version")) {
 		DRI2Version(&major, &minor);
