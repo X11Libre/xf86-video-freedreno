@@ -87,14 +87,6 @@ typedef struct _MSMRec
 	struct fd_device *dev;
 	char *deviceName;
 
-	struct {
-		int idx;
-		struct fd_ringbuffer *rings[8];
-		struct fd_ringbuffer *ring;
-		struct fd_bo *context_bos[3];
-		Bool fire;
-		uint32_t timestamp;
-	} ring;
 	struct fd_pipe *pipe;
 
 	/* for XA state tracker EXA: */
@@ -127,7 +119,7 @@ struct msm_pixmap_priv {
 Bool MSMAccelInit(ScreenPtr pScreen);
 void MSMAccelFini(ScreenPtr pScreen);
 void MSMFlushAccel(ScreenPtr pScreen);
-Bool MSMSetupExa(ScreenPtr, Bool softexa);
+Bool MSMSetupExa(ScreenPtr);
 Bool MSMSetupExaXA(ScreenPtr);
 void MSMFlushXA(MSMPtr pMsm);
 

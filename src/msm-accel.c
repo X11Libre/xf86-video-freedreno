@@ -29,7 +29,6 @@
 
 #include "msm.h"
 #include "msm-accel.h"
-#include "msm-accel-z1xx.h"
 
 #ifdef HAVE_XA
 #  include <xa_tracker.h>
@@ -40,14 +39,11 @@ MSMAccelInit(ScreenPtr pScreen)
 {
 	ScrnInfoPtr pScrn = xf86ScreenToScrn(pScreen);
 	MSMPtr pMsm = MSMPTR(pScrn);
-	Bool ret, softexa = FALSE;
+	Bool ret;
 
-	pMsm->pipe = fd_pipe_new(pMsm->dev, FD_PIPE_2D);
 #ifdef HAVE_XA
-	if (!pMsm->pipe && !pMsm->NoAccel) {
+	if (!pMsm->NoAccel) {
 		struct fd_pipe *p;
-
-		INFO_MSG("no 2D, trying 3D/XA");
 
 		p = fd_pipe_new(pMsm->dev, FD_PIPE_3D);
 		if (!p) {
@@ -58,35 +54,29 @@ MSMAccelInit(ScreenPtr pScreen)
 		pMsm->xa = xa_tracker_create(pMsm->drmFD);
 		if (!pMsm->xa) {
 			ERROR_MSG("could not setup XA");
+			fd_pipe_del(p);
 			goto no_xa;
 		}
 
 		pMsm->pipe = p;
 
 		INFO_MSG("using 3D/XA");
-
-		goto out;
 	}
 no_xa:
 #endif
-	if (!pMsm->pipe) {
-		INFO_MSG("no 2D pipe, falling back to software!");
-		softexa = TRUE;
-		goto out;
-	}
 
-	if (pMsm->NoAccel) {
-		INFO_MSG("Acceleration disabled in config file");
-		softexa = TRUE;
-	}
-
-out:
 #ifdef HAVE_XA
 	if (pMsm->xa)
 		ret = MSMSetupExaXA(pScreen);
 	else
 #endif
-	ret = MSMSetupExa(pScreen, softexa);
+	{
+		if (pMsm->NoAccel)
+			INFO_MSG("Acceleration disabled in config file");
+		else
+			INFO_MSG("no 3D/XA, falling back to software!");
+		ret = MSMSetupExa(pScreen);
+	}
 	if (ret) {
 		pMsm->dri = MSMDRI2ScreenInit(pScreen);
 	}
@@ -122,13 +112,10 @@ MSMAccelFini(ScreenPtr pScreen)
 void
 MSMFlushAccel(ScreenPtr pScreen)
 {
-	ScrnInfoPtr pScrn = xf86ScreenToScrn(pScreen);
-	MSMPtr pMsm = MSMPTR(pScrn);
-	if (pMsm->xa) {
 #ifdef HAVE_XA
+	MSMPtr pMsm = MSMPTR_FROM_SCREEN(pScreen);
+
+	if (pMsm->xa)
 		MSMFlushXA(pMsm);
 #endif
-	} else {
-		FIRE_RING(pMsm);
-	}
 }
