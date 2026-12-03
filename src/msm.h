@@ -50,10 +50,8 @@ struct xa_surface;
 
 typedef enum
 {
-	OPTION_FB,
 	OPTION_NOACCEL,
 	OPTION_SWCURSOR,
-	OPTION_SWREFRESHER,
 	OPTION_EXAMASK,
 	OPTION_VSYNC,
 	OPTION_DEBUG,
@@ -72,10 +70,8 @@ typedef struct _MSMRec
 	CreateScreenResourcesProcPtr CreateScreenResources;
 	ScreenBlockHandlerProcPtr BlockHandler;
 
-	Bool NoKMS;
 	Bool NoAccel;
 	Bool HWCursor;
-	Bool SWRefresher;
 
 	enum {
 		ACCEL_SOLID     = 0x1,
@@ -147,12 +143,6 @@ Bool drmmode_page_flip(DrawablePtr draw, PixmapPtr back, void *priv);
 void drmmode_wait_for_event(ScrnInfoPtr pScrn);
 Bool drmmode_screen_init(ScreenPtr pScreen);
 void drmmode_screen_fini(ScreenPtr pScreen);
-
-Bool fbmode_pre_init(ScrnInfoPtr pScrn);
-Bool fbmode_cursor_init(ScreenPtr pScreen);
-Bool fbmode_screen_init(ScreenPtr pScreen);
-void fbmode_screen_fini(ScreenPtr pScreen);
-
 
 #define MSM_OFFSCREEN_GEM 0x01
 
