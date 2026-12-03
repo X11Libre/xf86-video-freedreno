@@ -47,7 +47,7 @@
 #include "dixstruct.h"
 
 #include "msm.h"
-#include "msm-accel.h"
+#include "shadow.h"
 
 #include <drm.h>
 #include "xf86drm.h"
@@ -73,7 +73,6 @@
 static const OptionInfoRec MSMOptions[] = {
 		{OPTION_NOACCEL, "NoAccel", OPTV_BOOLEAN, {0}, FALSE},
 		{OPTION_SWCURSOR, "SWCursor", OPTV_BOOLEAN, {0}, FALSE},
-		{OPTION_EXAMASK, "examask", OPTV_INTEGER, {0}, FALSE},
 		{OPTION_VSYNC, "DefaultVsync", OPTV_INTEGER, {0}, FALSE},
 		{OPTION_DEBUG, "Debug", OPTV_BOOLEAN, {0}, FALSE},
 		{-1, NULL, OPTV_NONE, {0}, FALSE}
@@ -85,18 +84,16 @@ static void MSMLeaveVT(ScrnInfoPtr pScrn);
 
 Bool msmDebug = TRUE;
 
-static void
-MSMBlockHandler (ScreenPtr pScreen, void *pTimeout)
+static void *
+MSMShadowWindow(ScreenPtr pScreen, CARD32 row, CARD32 offset, int mode,
+		CARD32 *size, void *closure)
 {
-	ScrnInfoPtr pScrn = xf86ScreenToScrn(pScreen);
-	MSMPtr pMsm = MSMPTR(pScrn);
+	MSMPtr pMsm = MSMPTR_FROM_SCREEN(pScreen);
+	struct msm_dumb_bo *scanout = pMsm->scanout;
 
-	pScreen->BlockHandler = pMsm->BlockHandler;
-	pScreen->BlockHandler(pScreen, pTimeout);
-	pScreen->BlockHandler = MSMBlockHandler;
+	*size = scanout->pitch;
 
-	if (pScrn->vtSema)
-		MSMFlushAccel(pScreen);
+	return (uint8_t *)scanout->ptr + row * scanout->pitch + offset;
 }
 
 /*
@@ -150,8 +147,6 @@ MSMInitDRM(ScrnInfoPtr pScrn)
 		return FALSE;
 	}
 
-	pMsm->dev = fd_device_new(pMsm->drmFD);
-
 	pMsm->deviceName = drmGetDeviceNameFromFd(pMsm->drmFD);
 
 	return TRUE;
@@ -165,7 +160,6 @@ MSMPreInit(ScrnInfoPtr pScrn, int flags)
 	MSMPtr pMsm;
 	rgb defaultWeight = { 0, 0, 0 };
 	Gamma zeros = { 0.0, 0.0, 0.0 };
-	unsigned long val;
 
 	DEBUG_MSG("pre-init");
 
@@ -245,15 +239,9 @@ MSMPreInit(ScrnInfoPtr pScrn, int flags)
 	/* SWCursor - default FALSE */
 	pMsm->HWCursor = !xf86ReturnOptValBool(pMsm->options, OPTION_SWCURSOR, FALSE);
 
-	if (xf86GetOptValULong(pMsm->options, OPTION_EXAMASK, &val))
-		pMsm->examask = val;
-	else
-		pMsm->examask = ACCEL_DEFAULT;
-
 	INFO_MSG("Option Summary:");
 	INFO_MSG("  NoAccel:     %d", pMsm->NoAccel);
 	INFO_MSG("  HWCursor:    %d", pMsm->HWCursor);
-	INFO_MSG("  examask:     %d", pMsm->examask);
 	INFO_MSG("  Debug:       %d", msmDebug);
 
 	xf86PrintModes(pScrn);
@@ -297,7 +285,6 @@ MSMCreateScreenResources(ScreenPtr pScreen)
 {
 	ScrnInfoPtr pScrn = xf86ScreenToScrn(pScreen);
 	MSMPtr pMsm = MSMPTR(pScrn);
-	PixmapPtr ppix;
 
 	pScreen->CreateScreenResources = pMsm->CreateScreenResources;
 	if (!(*pScreen->CreateScreenResources)(pScreen))
@@ -307,14 +294,10 @@ MSMCreateScreenResources(ScreenPtr pScreen)
 	if (!MSMEnterVT(NULL))
 		return FALSE;
 
-	ppix = pScreen->GetScreenPixmap(pScreen);
-	if (ppix) {
-		int pitch = MSMAlignedStride(ppix->drawable.width,
-				ppix->drawable.bitsPerPixel);
-		pScreen->ModifyPixmapHeader(ppix, ppix->drawable.width,
-				ppix->drawable.height, ppix->drawable.depth,
-				ppix->drawable.bitsPerPixel, pitch, NULL);
-		msm_set_pixmap_bo(ppix, pMsm->scanout);
+	if (!shadowAdd(pScreen, pScreen->GetScreenPixmap(pScreen),
+			shadowUpdatePacked, MSMShadowWindow, 0, NULL)) {
+		ERROR_MSG("shadowAdd failed");
+		return FALSE;
 	}
 
 	return TRUE;
@@ -328,17 +311,21 @@ MSMCloseScreen(ScreenPtr pScreen)
 
 	DEBUG_MSG("close screen");
 
-	MSMAccelFini(pScreen);
+	shadowRemove(pScreen, pScreen->GetScreenPixmap(pScreen));
 
 	if (pScrn->vtSema) {
 		MSMLeaveVT(NULL);
 		pScrn->vtSema = FALSE;
 	}
 
+	pScreen->CloseScreen = pMsm->CloseScreen;
+	if (!(*pScreen->CloseScreen)(pScreen))
+		return FALSE;
+
+	/* the screen pixmap points into the shadow fb until here */
 	drmmode_screen_fini(pScreen);
 
-	pScreen->BlockHandler = pMsm->BlockHandler;
-	pScreen->CloseScreen = pMsm->CloseScreen;
+	return TRUE;
 
 	return (*pScreen->CloseScreen)(pScreen);
 }
@@ -348,7 +335,6 @@ MSMScreenInit(ScreenPtr pScreen, int argc, char **argv)
 {
 	ScrnInfoPtr pScrn = xf86ScreenToScrn(pScreen);
 	MSMPtr pMsm = MSMPTR(pScrn);
-	int displayWidth;
 
 	DEBUG_MSG("screen-init");
 
@@ -371,16 +357,18 @@ MSMScreenInit(ScreenPtr pScreen, int argc, char **argv)
 
 	/* Set up the X drawing area */
 
-	displayWidth = pScrn->displayWidth;
-	if (!displayWidth)
-		displayWidth = pScrn->virtualX;
+	if (!drmmode_screen_init(pScreen)) {
+		ERROR_MSG("drmmode_screen_init failed");
+		return FALSE;
+	}
 
 	xf86LoadSubModule(pScrn, "fb");
+	xf86LoadSubModule(pScrn, "shadow");
 
-	if (!fbScreenInit(pScreen, NULL,
+	if (!fbScreenInit(pScreen, pMsm->shadow_fb,
 			pScrn->virtualX, pScrn->virtualY,
 			pScrn->xDpi, pScrn->yDpi,
-			displayWidth, pScrn->bitsPerPixel)) {
+			pScrn->displayWidth, pScrn->bitsPerPixel)) {
 		ERROR_MSG("fbScreenInit failed");
 		return FALSE;
 	}
@@ -414,11 +402,10 @@ MSMScreenInit(ScreenPtr pScreen, int argc, char **argv)
 	/* Set up the backing store */
 	xf86SetBackingStore(pScreen);
 
-	/* Set up EXA */
-	xf86LoadSubModule(pScrn, "exa");
-
-	if (!MSMAccelInit(pScreen))
-		ERROR_MSG("Unable to setup EXA");
+	if (!shadowSetup(pScreen)) {
+		ERROR_MSG("shadowSetup failed");
+		return FALSE;
+	}
 
 	/* Set up the software cursor */
 	miDCInitialize(pScreen, xf86GetPointerScreenFuncs());
@@ -446,16 +433,8 @@ MSMScreenInit(ScreenPtr pScreen, int argc, char **argv)
 	pMsm->CreateScreenResources = pScreen->CreateScreenResources;
 	pScreen->CreateScreenResources = MSMCreateScreenResources;
 
-	pMsm->BlockHandler = pScreen->BlockHandler;
-	pScreen->BlockHandler = MSMBlockHandler;
-
 	if (!xf86CrtcScreenInit(pScreen)) {
 		ERROR_MSG("CRTCScreenInit failed");
-		return FALSE;
-	}
-
-	if (!drmmode_screen_init(pScreen)) {
-		ERROR_MSG("drmmode_screen_init failed");
 		return FALSE;
 	}
 

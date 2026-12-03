@@ -30,17 +30,10 @@
 #ifndef _MSM_H_
 #define _MSM_H_
 
+#include <stdint.h>
+
 #include "xf86.h"
 #include "damage.h"
-#include "exa.h"
-
-#include <freedreno_drmif.h>
-#include <freedreno_ringbuffer.h>
-
-struct xa_tracker;
-struct xa_surface;
-
-#define CREATE_PIXMAP_USAGE_DRI2 0x10000000
 
 #ifndef ARRAY_SIZE
 #  define ARRAY_SIZE(a) (sizeof((a)) / (sizeof(*(a))))
@@ -52,60 +45,38 @@ typedef enum
 {
 	OPTION_NOACCEL,
 	OPTION_SWCURSOR,
-	OPTION_EXAMASK,
 	OPTION_VSYNC,
 	OPTION_DEBUG,
 } MSMOpts;
 
-struct exa_state;
+/* A KMS dumb buffer */
+struct msm_dumb_bo {
+	uint32_t handle;
+	uint32_t pitch;
+	uint64_t size;
+	void *ptr;
+};
 
 typedef struct _MSMRec
 {
-	/* EXA driver structure */
-	ExaDriverPtr pExa;
-
-	Bool dri;
-
 	CloseScreenProcPtr CloseScreen;
 	CreateScreenResourcesProcPtr CreateScreenResources;
-	ScreenBlockHandlerProcPtr BlockHandler;
 
 	Bool NoAccel;
 	Bool HWCursor;
 
-	enum {
-		ACCEL_SOLID     = 0x1,
-		ACCEL_COPY      = 0x2,
-		ACCEL_COMPOSITE = 0x4,
-		ACCEL_DEFAULT   = ACCEL_SOLID | ACCEL_COPY | ACCEL_COMPOSITE,
-	} examask;
-
 	int drmFD;
 
-	int pending_page_flips;
-
-	struct fd_device *dev;
 	char *deviceName;
 
-	struct fd_pipe *pipe;
+	struct msm_dumb_bo *scanout;
 
-	/* for XA state tracker EXA: */
-	struct xa_tracker *xa;
-
-	/* EXA state: */
-	struct exa_state *exa;
-
-	struct fd_bo *scanout;
+	/* the screen pixmap's memory, copied to scanout by the shadow layer */
+	void *shadow_fb;
 
 	OptionInfoPtr     options;
 	EntityInfoPtr     pEnt;
 } MSMRec, *MSMPtr;
-
-struct msm_pixmap_priv {
-	struct fd_bo *bo;        /* for traditional 2d EXA */
-	struct xa_surface *surf; /* for XA state tracker EXA */
-	void *ptr;               /* for unacceleratable pixmaps */
-};
 
 /* Macro to get the private record from the ScreenInfo structure */
 #define MSMPTR(p) ((MSMPtr) ((p)->driverPrivate))
@@ -116,59 +87,16 @@ struct msm_pixmap_priv {
 #define MSMPTR_FROM_PIXMAP(_x)         \
 		MSMPTR_FROM_SCREEN((_x)->drawable.pScreen)
 
-Bool MSMAccelInit(ScreenPtr pScreen);
-void MSMAccelFini(ScreenPtr pScreen);
-void MSMFlushAccel(ScreenPtr pScreen);
-Bool MSMSetupExa(ScreenPtr);
-Bool MSMSetupExaXA(ScreenPtr);
-void MSMFlushXA(MSMPtr pMsm);
-
-typedef struct _MSMDRISwapCmd MSMDRISwapCmd;
-void MSMDRI2SwapComplete(MSMDRISwapCmd *cmd, uint32_t frame,
-		uint32_t tv_sec, uint32_t tv_usec);
-Bool MSMDRI2ScreenInit(ScreenPtr pScreen);
-void MSMDRI2CloseScreen(ScreenPtr pScreen);
-
 Bool drmmode_pre_init(ScrnInfoPtr pScrn, int fd, int cpp);
 int drmmode_cursor_init(ScreenPtr pScreen);
-Bool drmmode_page_flip(DrawablePtr draw, PixmapPtr back, void *priv);
-void drmmode_wait_for_event(ScrnInfoPtr pScrn);
 Bool drmmode_screen_init(ScreenPtr pScreen);
 void drmmode_screen_fini(ScreenPtr pScreen);
-
-#define MSM_OFFSCREEN_GEM 0x01
-
-
-#define xFixedtoDouble(_f) (double) ((_f)/(double) xFixed1)
-
-#define exchange(a, b) {     \
-		typeof(a) tmp = a;   \
-		a = b;               \
-		b = tmp;             \
-	}
-
-struct fd_bo *msm_get_pixmap_bo(PixmapPtr);
-#ifdef HAVE_XA
-struct xa_surface *msm_get_pixmap_surf(PixmapPtr pix);
-#endif
-void msm_set_pixmap_bo(PixmapPtr pix, struct fd_bo *bo);
-int msm_get_pixmap_name(PixmapPtr pix, unsigned int *name, unsigned int *pitch);
-void msm_pixmap_exchange(PixmapPtr a, PixmapPtr b);
 
 /**
  * This controls whether debug statements (and function "trace" enter/exit)
  * messages are sent to the log file (TRUE) or are ignored (FALSE).
  */
 extern Bool msmDebug;
-
-static inline unsigned int
-MSMAlignedStride(unsigned int width, unsigned int bitsPerPixel)
-{
-	const unsigned align = 32;
-	unsigned int alignedWidth;
-	alignedWidth = (width + (align - 1)) & ~(align - 1);
-	return ((alignedWidth * bitsPerPixel) + 7) / 8;
-}
 
 /* Various logging/debug macros for use in the X driver and the external
  * sub-modules:
