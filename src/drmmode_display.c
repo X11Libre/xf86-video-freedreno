@@ -32,6 +32,7 @@
 
 #include "msm.h"
 #include "xf86Crtc.h"
+#include "xf86drm.h"
 #include "xf86drmMode.h"
 #include "xf86DDC.h"
 #include "xf86Cursor.h"
@@ -48,6 +49,7 @@
 #include <X11/extensions/dpmsconst.h>
 
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <errno.h>
 #include <libudev.h>
 
@@ -59,7 +61,6 @@ typedef struct {
 	uint32_t fb_id;
 	drmModeResPtr mode_res;
 	int cpp;
-	drmEventContext event_context;
 #ifdef HAVE_LIBUDEV
 	struct udev_monitor *uevent_monitor;
 #endif
@@ -68,9 +69,8 @@ typedef struct {
 typedef struct {
 	drmmode_ptr drmmode;
 	drmModeCrtcPtr mode_crtc;
-	struct fd_bo *cursor;
-	struct fd_bo *rotate_bo;
-	int rotate_pitch;
+	struct msm_dumb_bo *cursor;
+	struct msm_dumb_bo *rotate_bo;
 	PixmapPtr rotate_pixmap;
 	uint32_t rotate_fb_id;
 	Bool cursor_visible;
@@ -95,22 +95,65 @@ typedef struct {
 	drmmode_prop_ptr props;
 } drmmode_output_private_rec, *drmmode_output_private_ptr;
 
-typedef struct {
-	drmmode_ptr drmmode;
-	unsigned old_fb_id;
-	int flip_count;
-	void *event_data;
-	unsigned int fe_frame;
-	unsigned int fe_tv_sec;
-	unsigned int fe_tv_usec;
-} drmmode_flipdata_rec, *drmmode_flipdata_ptr;
-
-typedef struct {
-	drmmode_flipdata_ptr flipdata;
-	Bool dispatch_me;
-} drmmode_flipevtcarrier_rec, *drmmode_flipevtcarrier_ptr;
-
 static void drmmode_output_dpms(xf86OutputPtr output, int mode);
+
+static struct msm_dumb_bo *
+dumb_bo_create(int fd, unsigned width, unsigned height, unsigned bpp)
+{
+	struct drm_mode_create_dumb create = {
+		.width = width,
+		.height = height,
+		.bpp = bpp,
+	};
+	struct drm_mode_map_dumb map = { 0 };
+	struct drm_mode_destroy_dumb destroy = { 0 };
+	struct msm_dumb_bo *bo;
+	void *ptr;
+
+	bo = calloc(1, sizeof(*bo));
+	if (!bo)
+		return NULL;
+
+	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &create))
+		goto err_free;
+
+	map.handle = create.handle;
+	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &map))
+		goto err_destroy;
+
+	ptr = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+			fd, map.offset);
+	if (ptr == MAP_FAILED)
+		goto err_destroy;
+
+	bo->handle = create.handle;
+	bo->pitch = create.pitch;
+	bo->size = create.size;
+	bo->ptr = ptr;
+
+	return bo;
+
+err_destroy:
+	destroy.handle = create.handle;
+	drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+err_free:
+	free(bo);
+	return NULL;
+}
+
+static void
+dumb_bo_destroy(int fd, struct msm_dumb_bo *bo)
+{
+	struct drm_mode_destroy_dumb destroy = { 0 };
+
+	if (!bo)
+		return;
+
+	munmap(bo->ptr, bo->size);
+	destroy.handle = bo->handle;
+	drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+	free(bo);
+}
 
 static drmmode_ptr
 drmmode_from_scrn(ScrnInfoPtr scrn)
@@ -127,21 +170,19 @@ drmmode_from_scrn(ScrnInfoPtr scrn)
 
 static PixmapPtr
 drmmode_pixmap_wrap(ScreenPtr pScreen, int width, int height, int depth,
-		int bpp, int pitch, struct fd_bo *bo, void *data)
+		int bpp, int pitch, void *data)
 {
-	MSMPtr pMsm = MSMPTR_FROM_SCREEN(pScreen);
 	PixmapPtr ppix;
-
-	if (!pMsm->NoAccel)
-		data = NULL;
 
 	ppix = pScreen->CreatePixmap(pScreen, 0, 0, depth, 0);
 	if (!ppix)
 		return NULL;
 
-	pScreen->ModifyPixmapHeader(ppix, width, height, depth, bpp,
-			pitch, data);
-	msm_set_pixmap_bo(ppix, bo);
+	if (!pScreen->ModifyPixmapHeader(ppix, width, height, depth, bpp,
+			pitch, data)) {
+		dixDestroyPixmap(ppix, 0);
+		return NULL;
+	}
 
 	return ppix;
 }
@@ -209,106 +250,6 @@ drmmode_crtc_dpms(xf86CrtcPtr drmmode_crtc, int mode)
 
 }
 
-static void
-drmmode_fbcon_copy(ScreenPtr pScreen)
-{
-	ScrnInfoPtr pScrn = xf86ScreenToScrn(pScreen);
-	MSMPtr pMsm = MSMPTR(pScrn);
-	ExaDriverPtr exa = pMsm->pExa;
-	drmmode_ptr drmmode = NULL;
-	xf86CrtcConfigPtr config = XF86_CRTC_CONFIG_PTR(pScrn);
-	drmModeFBPtr fb;
-	unsigned w = pScrn->virtualX, h = pScrn->virtualY, bpp = pScrn->bitsPerPixel;
-	uint32_t fbcon_id = 0;
-	struct fd_bo *fbcon_bo;
-	PixmapPtr fbcon_pix, scanout_pix;
-	void *ptr;
-	int i;
-
-	for (i = 0; i < config->num_crtc; i++) {
-		drmmode_crtc_private_ptr crtc = config->crtc[0]->driver_private;
-		if (crtc->mode_crtc->buffer_id) {
-			fbcon_id = crtc->mode_crtc->buffer_id;
-			drmmode = crtc->drmmode;
-		}
-	}
-
-	if (!fbcon_id)
-		goto fallback;
-
-	fb = drmModeGetFB(drmmode->fd, fbcon_id);
-	if (!fb) {
-		xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
-				"Failed to retrieve fbcon fb: id %d\n", fbcon_id);
-		goto fallback;
-	}
-
-	if (fb->depth != pScrn->depth || fb->width != w || fb->height != h) {
-		drmModeFreeFB(fb);
-		goto fallback;
-	}
-
-	fbcon_bo = fd_bo_from_handle(pMsm->dev, fb->handle,
-			fb->height * fb->pitch);
-	if (!fbcon_bo) {
-		xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
-				"Failed to retrieve fbcon buffer: handle=0x%08x\n",
-				fb->handle);
-		drmModeFreeFB(fb);
-		goto fallback;
-	}
-
-	fbcon_pix = drmmode_pixmap_wrap(pScreen, fb->width, fb->height,
-			fb->depth, fb->bpp, fb->pitch, fbcon_bo, NULL);
-	drmModeFreeFB(fb);
-	if (!fbcon_pix) {
-		xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
-				"Failed to create pixmap for fbcon contents\n");
-		goto fallback;
-	}
-
-	scanout_pix = drmmode_pixmap_wrap(pScreen, w, h, pScrn->depth,
-			bpp, pScrn->displayWidth * bpp / 8, pMsm->scanout, NULL);
-	if (!scanout_pix) {
-		xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
-				"Failed to init scanout pixmap for fbcon mirror\n");
-		dixDestroyPixmap(fbcon_pix, 0);
-		goto fallback;
-	}
-
-	/* we could use CopyArea() and get the normal sw fallbacks, but
-	 * then we need to do things in terms of drawables and regions.
-	 * So meh, we have XA, let's not worry too much about it.
-	 */
-	if (!exa->PrepareCopy(fbcon_pix, scanout_pix, 0, 0, GXcopy, ~0))
-		goto fallback;
-	exa->Copy(scanout_pix, 0, 0, 0, 0, w, h);
-	exa->DoneCopy(scanout_pix);
-
-	/* shouldn't really be needed, the PrepareAccess below will do this,
-	 * but for good measure:
-	 */
-	MSMFlushAccel(pScreen);
-
-	/* wait for completion before continuing, avoids seeing a momentary
-	 * flash of "corruption" on occasion
-	 */
-	exa->PrepareAccess(scanout_pix, EXA_PREPARE_SRC);
-	exa->FinishAccess(scanout_pix, EXA_PREPARE_SRC);
-
-	dixDestroyPixmap(scanout_pix, 0);
-	dixDestroyPixmap(fbcon_pix, 0);
-	pScreen->canDoBGNoneRoot = TRUE;
-
-	return;
-
-fallback:
-	ptr = fd_bo_map(pMsm->scanout);
-	if (!ptr)
-		return;
-	memset(ptr, 0x00, fd_bo_size(pMsm->scanout));
-}
-
 static Bool
 drmmode_set_mode_major(xf86CrtcPtr crtc, DisplayModePtr mode,
 		Rotation rotation, int x, int y)
@@ -326,18 +267,16 @@ drmmode_set_mode_major(xf86CrtcPtr crtc, DisplayModePtr mode,
 	drmModeModeInfo kmode;
 
 	if (drmmode->fb_id == 0) {
-		int pitch = MSMAlignedStride(pScrn->virtualX,
-				pScrn->bitsPerPixel);
 		ret = drmModeAddFB(drmmode->fd, pScrn->virtualX, pScrn->virtualY,
-				pScrn->depth, pScrn->bitsPerPixel, pitch,
-				fd_bo_handle(pMsm->scanout), &drmmode->fb_id);
+				pScrn->depth, pScrn->bitsPerPixel,
+				pMsm->scanout->pitch, pMsm->scanout->handle,
+				&drmmode->fb_id);
 		if (ret) {
 			xf86DrvMsg(crtc->scrn->scrnIndex, X_ERROR,
 					"Error adding FB for scanout: %s\n",
 					strerror(-ret));
 			return FALSE;
 		}
-		pScrn->displayWidth = pitch / (pScrn->bitsPerPixel >> 3);
 	}
 
 	if (!xf86CrtcRotate(crtc))
@@ -420,16 +359,15 @@ static Bool
 drmmode_load_cursor_argb_check(xf86CrtcPtr crtc, CARD32 *image)
 {
 	drmmode_crtc_private_ptr drmmode_crtc = crtc->driver_private;
-	struct fd_bo *cursor = drmmode_crtc->cursor;
+	struct msm_dumb_bo *cursor = drmmode_crtc->cursor;
 	drmmode_ptr drmmode = drmmode_crtc->drmmode;
-	void *ptr = fd_bo_map(cursor);
 	int ret = 0;
 
-	convert_cursor(ptr, image, 64, 64);
+	convert_cursor(cursor->ptr, image, cursor->pitch / 4, 64);
 
 	if (drmmode_crtc->cursor_visible) {
 		ret = drmModeSetCursor(drmmode->fd, drmmode_crtc->mode_crtc->crtc_id,
-				fd_bo_handle(cursor), 64, 64);
+				cursor->handle, 64, 64);
 	}
 
 	return ret == 0;
@@ -459,55 +397,39 @@ drmmode_show_cursor (xf86CrtcPtr crtc)
 	drmmode_ptr drmmode = drmmode_crtc->drmmode;
 
 	drmModeSetCursor(drmmode->fd, drmmode_crtc->mode_crtc->crtc_id,
-			fd_bo_handle(drmmode_crtc->cursor), 64, 64);
+			drmmode_crtc->cursor->handle, 64, 64);
 	drmmode_crtc->cursor_visible = TRUE;
 }
 
 static void *
 drmmode_crtc_shadow_allocate(xf86CrtcPtr crtc, int width, int height)
 {
-	ScrnInfoPtr pScrn = crtc->scrn;
-	MSMPtr pMsm = MSMPTR(pScrn);
 	drmmode_crtc_private_ptr drmmode_crtc = crtc->driver_private;
 	drmmode_ptr drmmode = drmmode_crtc->drmmode;
-	int ret, pitch, size;
-	void *ptr;
+	int ret;
 
-	pitch = MSMAlignedStride(width, 32);
-	size = pitch * height;
-
-	drmmode_crtc->rotate_pitch = pitch;
-	drmmode_crtc->rotate_bo = fd_bo_new(pMsm->dev, size,
-			DRM_FREEDRENO_GEM_TYPE_KMEM);
+	drmmode_crtc->rotate_bo = dumb_bo_create(drmmode->fd, width, height,
+			crtc->scrn->bitsPerPixel);
 	if (!drmmode_crtc->rotate_bo) {
 		xf86DrvMsg(crtc->scrn->scrnIndex, X_ERROR,
 				"Couldn't allocate shadow memory for rotated CRTC\n");
 		return NULL;
 	}
 
-	ptr = fd_bo_map(drmmode_crtc->rotate_bo);
-	if (!ptr) {
-		xf86DrvMsg(crtc->scrn->scrnIndex, X_ERROR,
-				"Couldn't get virtual address of shadow scanout\n");
-		fd_bo_del(drmmode_crtc->rotate_bo);
-		drmmode_crtc->rotate_bo = NULL;
-		return NULL;
-	}
-
 	ret = drmModeAddFB(drmmode->fd, width, height, crtc->scrn->depth,
-			crtc->scrn->bitsPerPixel, drmmode_crtc->rotate_pitch,
-			fd_bo_handle(drmmode_crtc->rotate_bo),
+			crtc->scrn->bitsPerPixel, drmmode_crtc->rotate_bo->pitch,
+			drmmode_crtc->rotate_bo->handle,
 			&drmmode_crtc->rotate_fb_id);
 	if (ret) {
 		xf86DrvMsg(crtc->scrn->scrnIndex, X_ERROR,
 				"Error adding FB for shadow scanout: %s\n",
 				strerror(-ret));
-		fd_bo_del(drmmode_crtc->rotate_bo);
+		dumb_bo_destroy(drmmode->fd, drmmode_crtc->rotate_bo);
 		drmmode_crtc->rotate_bo = NULL;
 		return NULL;
 	}
 
-	return ptr;
+	return drmmode_crtc->rotate_bo->ptr;
 }
 
 static PixmapPtr
@@ -519,11 +441,12 @@ drmmode_crtc_shadow_create(xf86CrtcPtr crtc, void *data, int width, int height)
 
 	if (!data)
 		data = drmmode_crtc_shadow_allocate (crtc, width, height);
+	if (!data)
+		return NULL;
 
 	rotate_pixmap = drmmode_pixmap_wrap(pScrn->pScreen, width, height,
 			pScrn->depth, pScrn->bitsPerPixel,
-			drmmode_crtc->rotate_pitch,
-			drmmode_crtc->rotate_bo, data);
+			drmmode_crtc->rotate_bo->pitch, data);
 
 	drmmode_crtc->rotate_pixmap = rotate_pixmap;
 	return drmmode_crtc->rotate_pixmap;
@@ -541,7 +464,7 @@ drmmode_crtc_shadow_destroy(xf86CrtcPtr crtc, PixmapPtr rotate_pixmap, void *dat
 	if (data) {
 		drmModeRmFB(drmmode->fd, drmmode_crtc->rotate_fb_id);
 		drmmode_crtc->rotate_fb_id = 0;
-		fd_bo_del(drmmode_crtc->rotate_bo);
+		dumb_bo_destroy(drmmode->fd, drmmode_crtc->rotate_bo);
 		drmmode_crtc->rotate_bo = NULL;
 		drmmode_crtc->rotate_pixmap = NULL;
 	}
@@ -581,7 +504,6 @@ static const xf86CrtcFuncsRec drmmode_crtc_funcs = {
 static void
 drmmode_crtc_init(ScrnInfoPtr pScrn, drmmode_ptr drmmode, int num)
 {
-	MSMPtr pMsm = MSMPTR(pScrn);
 	xf86CrtcPtr crtc;
 	drmmode_crtc_private_ptr drmmode_crtc;
 
@@ -594,8 +516,7 @@ drmmode_crtc_init(ScrnInfoPtr pScrn, drmmode_ptr drmmode, int num)
 			drmmode->mode_res->crtcs[num]);
 	drmmode_crtc->drmmode = drmmode;
 
-	drmmode_crtc->cursor = fd_bo_new(pMsm->dev, 64*64*4,
-			DRM_FREEDRENO_GEM_TYPE_KMEM);
+	drmmode_crtc->cursor = dumb_bo_create(drmmode->fd, 64, 64, 32);
 	assert(drmmode_crtc->cursor);
 
 	crtc->driver_private = drmmode_crtc;
@@ -1067,19 +988,17 @@ drmmode_xf86crtc_resize(ScrnInfoPtr pScrn, int width, int height)
 	MSMPtr pMsm = MSMPTR(pScrn);
 	drmmode_crtc_private_ptr drmmode_crtc = NULL;
 	drmmode_ptr drmmode = NULL;
-	uint32_t old_width, old_height, old_pitch, old_fb_id = 0;
-	struct fd_bo *old_bo = NULL;
-	int ret, i, pitch, size;
+	uint32_t old_fb_id;
+	struct msm_dumb_bo *old_bo = NULL, *new_bo;
+	int ret, i, cpp = pScrn->bitsPerPixel >> 3;
+	void *old_shadow = pMsm->shadow_fb, *new_shadow;
 	PixmapPtr ppix;
-	void *ptr;
 
-	pitch = MSMAlignedStride(width, 32);
-	size = pitch * height;
+	if (!xf86_config->num_crtc)
+		return FALSE;
 
-	if (xf86_config->num_crtc) {
-		drmmode_crtc = xf86_config->crtc[0]->driver_private;
-		drmmode = drmmode_crtc->drmmode;
-	}
+	drmmode_crtc = xf86_config->crtc[0]->driver_private;
+	drmmode = drmmode_crtc->drmmode;
 
 	DEBUG_MSG("resize called %d %d\n", width, height);
 
@@ -1088,48 +1007,46 @@ drmmode_xf86crtc_resize(ScrnInfoPtr pScrn, int width, int height)
 			pMsm->scanout && drmmode->fb_id)
 		return TRUE;
 
-	old_width = pScrn->virtualX;
-	old_height = pScrn->virtualY;
-	old_pitch = pScrn->displayWidth;
-	if (drmmode)
-		old_fb_id = drmmode->fb_id;
+	old_fb_id = drmmode->fb_id;
 	old_bo = pMsm->scanout;
 
-	pMsm->scanout = fd_bo_new(pMsm->dev, size,
-			DRM_FREEDRENO_GEM_TYPE_KMEM);
+	new_bo = dumb_bo_create(drmmode->fd, width, height,
+			pScrn->bitsPerPixel);
+	if (!new_bo)
+		return FALSE;
 
-	if (!pMsm->scanout)
-		goto fail;
+	new_shadow = calloc(height, (new_bo->pitch / cpp) * cpp);
+	if (!new_shadow) {
+		dumb_bo_destroy(drmmode->fd, new_bo);
+		return FALSE;
+	}
 
+	ret = drmModeAddFB(drmmode->fd, width, height, pScrn->depth,
+			pScrn->bitsPerPixel, new_bo->pitch, new_bo->handle,
+			&drmmode->fb_id);
+	if (ret) {
+		free(new_shadow);
+		dumb_bo_destroy(drmmode->fd, new_bo);
+		drmmode->fb_id = old_fb_id;
+		return FALSE;
+	}
+
+	memset(new_bo->ptr, 0x00, new_bo->size);
+
+	pMsm->scanout = new_bo;
+	pMsm->shadow_fb = new_shadow;
 	pScrn->virtualX = width;
 	pScrn->virtualY = height;
-	pScrn->displayWidth = pitch / (pScrn->bitsPerPixel >> 3);
-
-	ptr = fd_bo_map(pMsm->scanout);
-
-	if (drmmode) {
-		ret = drmModeAddFB(drmmode->fd, width, height, pScrn->depth,
-				pScrn->bitsPerPixel, pitch, fd_bo_handle(pMsm->scanout),
-				&drmmode->fb_id);
-		if (ret)
-			goto fail;
-	}
-
-	if (!old_fb_id) {
-		drmmode_fbcon_copy(screen);
-	} else {
-		memset(ptr, 0x00, fd_bo_size(pMsm->scanout));
-	}
+	pScrn->displayWidth = new_bo->pitch / cpp;
 
 	/* NOTE do everything that could fail before this point,
 	 * otherwise you could end up w/ screen pixmap pointing
 	 * at the wrong scanout bo
 	 */
 	ppix = screen->GetScreenPixmap(screen);
-	if (ppix) {
-		screen->ModifyPixmapHeader(ppix, width, height, -1, -1, pitch, ptr);
-		msm_set_pixmap_bo(ppix, pMsm->scanout);
-	}
+	if (ppix)
+		screen->ModifyPixmapHeader(ppix, width, height, -1, -1,
+				pScrn->displayWidth * cpp, new_shadow);
 
 	for (i = 0; i < xf86_config->num_crtc; i++) {
 		xf86CrtcPtr crtc = xf86_config->crtc[i];
@@ -1143,20 +1060,10 @@ drmmode_xf86crtc_resize(ScrnInfoPtr pScrn, int width, int height)
 
 	if (old_fb_id)
 		drmModeRmFB(drmmode->fd, old_fb_id);
-	if (old_bo)
-		fd_bo_del(old_bo);
+	dumb_bo_destroy(drmmode->fd, old_bo);
+	free(old_shadow);
 
 	return TRUE;
-
- fail:
-	pMsm->scanout = old_bo;
-	pScrn->virtualX = old_width;
-	pScrn->virtualY = old_height;
-	pScrn->displayWidth = old_pitch;
-	if (drmmode)
-		drmmode->fb_id = old_fb_id;
-
-	return FALSE;
 }
 
 static const xf86CrtcConfigFuncsRec drmmode_xf86crtc_config_funcs = {
@@ -1257,96 +1164,6 @@ drmmode_cursor_init(ScreenPtr pScreen)
 	return xf86_cursors_init(pScreen, 64, 64, flags);
 }
 
-Bool
-drmmode_page_flip(DrawablePtr draw, PixmapPtr back, void *priv)
-{
-	ScrnInfoPtr pScrn = xf86ScreenToScrn(draw->pScreen);
-	MSMPtr pMsm = MSMPTR(pScrn);
-	struct fd_bo *back_bo = msm_get_pixmap_bo(back);
-	xf86CrtcConfigPtr config = XF86_CRTC_CONFIG_PTR(pScrn);
-	drmmode_crtc_private_ptr crtc = config->crtc[0]->driver_private;
-	drmmode_ptr mode = crtc->drmmode;
-	drmmode_flipdata_ptr flipdata;
-	drmmode_flipevtcarrier_ptr flipcarrier;
-	unsigned int ref_crtc_hw_id = 0;
-	int ret, i, old_fb_id, emitted = 0;
-
-	old_fb_id = mode->fb_id;
-	ret = drmModeAddFB(mode->fd, pScrn->virtualX, pScrn->virtualY,
-			pScrn->depth, pScrn->bitsPerPixel,
-			pScrn->displayWidth * pScrn->bitsPerPixel / 8,
-			fd_bo_handle(back_bo), &mode->fb_id);
-	if (ret) {
-		xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
-				"add fb failed: %s\n", strerror(errno));
-		return FALSE;
-	}
-
-	flipdata = calloc(1, sizeof(drmmode_flipdata_rec));
-	if (!flipdata) {
-		xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
-				"flip queue: data alloc failed.\n");
-		goto error_undo;
-	}
-
-	flipdata->event_data = priv;
-	flipdata->drmmode = mode;
-
-	for (i = 0; i < config->num_crtc; i++) {
-		crtc = config->crtc[i]->driver_private;
-
-		if (!config->crtc[i]->enabled)
-			continue;
-
-		if (ref_crtc_hw_id == 0)
-			ref_crtc_hw_id = (1 << i);
-
-		flipdata->flip_count++;
-
-		flipcarrier = calloc(1, sizeof(drmmode_flipevtcarrier_rec));
-		if (!flipcarrier) {
-			xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
-					"flip queue: carrier alloc failed.\n");
-			if (emitted == 0)
-				free(flipdata);
-			goto error_undo;
-		}
-
-		/* Only the reference crtc will finally deliver its page flip
-		 * completion event. All other crtc's events will be discarded.
-		 */
-		flipcarrier->dispatch_me = ((1 << i) == ref_crtc_hw_id);
-		flipcarrier->flipdata = flipdata;
-
-		ret = drmModePageFlip(mode->fd, crtc->mode_crtc->crtc_id,
-				mode->fb_id, DRM_MODE_PAGE_FLIP_EVENT,
-				flipcarrier);
-		if (ret) {
-			xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
-					"flip queue failed: %s\n", strerror(errno));
-
-			free(flipcarrier);
-			if (emitted == 0)
-				free(flipdata);
-			goto error_undo;
-		}
-
-		emitted++;
-	}
-
-	/* Will release old fb after all crtc's completed flip. */
-	flipdata->old_fb_id = old_fb_id;
-
-	pMsm->scanout = back_bo;
-
-	return TRUE;
-
-error_undo:
-	drmModeRmFB(mode->fd, mode->fb_id);
-	mode->fb_id = old_fb_id;
-	return FALSE;
-}
-
 #ifdef HAVE_LIBUDEV
 static void
 drmmode_handle_uevents(ScrnInfoPtr scrn)
@@ -1417,85 +1234,40 @@ drmmode_uevent_fini(ScrnInfoPtr scrn)
 #endif
 }
 
-static void
-drmmode_flip_handler(int fd, unsigned int frame, unsigned int tv_sec,
-		unsigned int tv_usec, void *event_data)
-{
-	drmmode_flipevtcarrier_ptr flipcarrier = event_data;
-	drmmode_flipdata_ptr flipdata = flipcarrier->flipdata;
-	drmmode_ptr drmmode = flipdata->drmmode;
-
-	/* Is this the event whose info shall be delivered to higher level? */
-	if (flipcarrier->dispatch_me) {
-		/* Yes: Cache msc, ust for later delivery. */
-		flipdata->fe_frame = frame;
-		flipdata->fe_tv_sec = tv_sec;
-		flipdata->fe_tv_usec = tv_usec;
-	}
-	free(flipcarrier);
-
-	/* Last crtc completed flip? */
-	flipdata->flip_count--;
-	if (flipdata->flip_count > 0)
-		return;
-
-	/* Release framebuffer */
-	drmModeRmFB(drmmode->fd, flipdata->old_fb_id);
-
-	if (flipdata->event_data) {
-		/* Deliver cached msc, ust from reference crtc to flip event handler */
-		MSMDRI2SwapComplete(flipdata->event_data, flipdata->fe_frame,
-				flipdata->fe_tv_sec, flipdata->fe_tv_usec);
-	}
-
-	free(flipdata);
-}
-
-static void
-drmmode_notify_fd(int fd, int notify, void *data)
-{
-	ScrnInfoPtr scrn = data;
-	drmmode_ptr drmmode = drmmode_from_scrn(scrn);
-	drmHandleEvent(drmmode->fd, &drmmode->event_context);
-}
-
-void
-drmmode_wait_for_event(ScrnInfoPtr pScrn)
-{
-	drmmode_ptr drmmode = drmmode_from_scrn(pScrn);
-	drmHandleEvent(drmmode->fd, &drmmode->event_context);
-}
-
+/* Allocates the scanout buffer and the shadow fb; call before fbScreenInit(). */
 Bool
 drmmode_screen_init(ScreenPtr pScreen)
 {
 	ScrnInfoPtr pScrn = xf86ScreenToScrn(pScreen);
 	drmmode_ptr drmmode = drmmode_from_scrn(pScrn);
 	MSMPtr pMsm = MSMPTR(pScrn);
-	int pitch, size;
+	int cpp = pScrn->bitsPerPixel >> 3;
 
 	/* NOTE: we need an initial scanout buffer, in case no attached
 	 * display:
 	 */
-	pitch = MSMAlignedStride(pScrn->virtualX, pScrn->bitsPerPixel);
-	size = pitch * pScrn->virtualY;
-	DEBUG_MSG("initial scanout buffer: %dx%d@%d (size=%d, pitch=%d)",
-		pScrn->virtualX, pScrn->virtualY, pScrn->bitsPerPixel,
-		size, pitch);
-	pMsm->scanout = fd_bo_new(pMsm->dev, size,
-			DRM_FREEDRENO_GEM_TYPE_KMEM);
+	pMsm->scanout = dumb_bo_create(drmmode->fd, pScrn->virtualX,
+			pScrn->virtualY, pScrn->bitsPerPixel);
 	if (!pMsm->scanout) {
 		ERROR_MSG("Error allocating scanout buffer");
 		return FALSE;
 	}
+	memset(pMsm->scanout->ptr, 0x00, pMsm->scanout->size);
+
+	pScrn->displayWidth = pMsm->scanout->pitch / cpp;
+	DEBUG_MSG("initial scanout buffer: %dx%d@%d (pitch=%d)",
+		pScrn->virtualX, pScrn->virtualY, pScrn->bitsPerPixel,
+		pMsm->scanout->pitch);
+
+	pMsm->shadow_fb = calloc(pScrn->virtualY, pScrn->displayWidth * cpp);
+	if (!pMsm->shadow_fb) {
+		ERROR_MSG("Error allocating shadow fb");
+		dumb_bo_destroy(drmmode->fd, pMsm->scanout);
+		pMsm->scanout = NULL;
+		return FALSE;
+	}
 
 	drmmode_uevent_init(pScrn);
-
-	/* Plug in a pageflip completion event handler */
-	drmmode->event_context.version = DRM_EVENT_CONTEXT_VERSION;
-	drmmode->event_context.page_flip_handler = drmmode_flip_handler;
-
-	SetNotifyFd(drmmode->fd, drmmode_notify_fd, X_NOTIFY_READ, pScrn);
 
 	return TRUE;
 }
@@ -1507,8 +1279,9 @@ drmmode_screen_fini(ScreenPtr pScreen)
 	MSMPtr pMsm = MSMPTR(pScrn);
 	drmmode_ptr drmmode = drmmode_from_scrn(pScrn);
 	drmmode_uevent_fini(pScrn);
-	RemoveNotifyFd(drmmode->fd);
 	drmmode_remove_fb(pScrn);
-	fd_bo_del(pMsm->scanout);
+	dumb_bo_destroy(drmmode->fd, pMsm->scanout);
 	pMsm->scanout = NULL;
+	free(pMsm->shadow_fb);
+	pMsm->shadow_fb = NULL;
 }

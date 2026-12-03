@@ -41,12 +41,6 @@ Default: Disabled
 Disable HW mouse cursor.
 .IP
 Default: Disabled
-.TP
-.BI "Option \*qexamask\*q \*q" integer \*q
-Bitmask of enabled EXA functions: 1-Solid, 2-Copy, 4-Composite.
-Mostly intended for debugging.
-.IP
-Default: 7
 
 .SH OUTPUT CONFIGURATION
 The driver supports runtime configuration of detected outputs.  You can use the
