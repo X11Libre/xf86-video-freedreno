@@ -14,6 +14,7 @@ freedreno \- X.Org driver for Adreno mobile GPUs
 .SH DESCRIPTION
 .B freedreno
 is an open/free __xservername__ driver for Adreno mobile GPUs.  The driver uses the drm/msm kernel driver, and supports xrandr, page flipping, hardware cursor, etc.
+2D acceleration and DRI2 use glamor, which renders with OpenGL through Mesa.
 .SH SUPPORTED HARDWARE
 .B freedreno
 supports the a22x and a3xx mobile GPUs (as found in APQ8060A, APQ8064, APQ8x74, etc.)
