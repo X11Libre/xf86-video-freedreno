@@ -35,6 +35,9 @@
 #include "xf86.h"
 #include "damage.h"
 
+#define GLAMOR_FOR_XORG 1
+#include "glamor.h"
+
 #ifndef ARRAY_SIZE
 #  define ARRAY_SIZE(a) (sizeof((a)) / (sizeof(*(a))))
 #endif
@@ -57,6 +60,12 @@ struct msm_dumb_bo {
 	void *ptr;
 };
 
+/* A scanout buffer: a GBM bo with glamor, a dumb buffer without */
+struct msm_bo {
+	struct msm_dumb_bo *dumb;
+	struct gbm_bo *gbm;
+};
+
 typedef struct _MSMRec
 {
 	CloseScreenProcPtr CloseScreen;
@@ -65,11 +74,18 @@ typedef struct _MSMRec
 	Bool NoAccel;
 	Bool HWCursor;
 
+	/* glamor renders; otherwise the shadow fb is used */
+	Bool glamor;
+	struct gbm_device *gbm;
+
+	Bool dri;
+	int pending_page_flips;
+
 	int drmFD;
 
 	char *deviceName;
 
-	struct msm_dumb_bo *scanout;
+	struct msm_bo scanout;
 
 	/* the screen pixmap's memory, copied to scanout by the shadow layer */
 	void *shadow_fb;
@@ -87,10 +103,25 @@ typedef struct _MSMRec
 #define MSMPTR_FROM_PIXMAP(_x)         \
 		MSMPTR_FROM_SCREEN((_x)->drawable.pScreen)
 
+typedef struct _MSMDRISwapCmd MSMDRISwapCmd;
+void MSMDRI2SwapComplete(MSMDRISwapCmd *cmd, uint32_t frame,
+		uint32_t tv_sec, uint32_t tv_usec);
+Bool MSMDRI2ScreenInit(ScreenPtr pScreen);
+void MSMDRI2CloseScreen(ScreenPtr pScreen);
+
 Bool drmmode_pre_init(ScrnInfoPtr pScrn, int fd, int cpp);
 int drmmode_cursor_init(ScreenPtr pScreen);
+Bool drmmode_page_flip(DrawablePtr draw, PixmapPtr back, void *priv);
+void drmmode_wait_for_event(ScrnInfoPtr pScrn);
 Bool drmmode_screen_init(ScreenPtr pScreen);
 void drmmode_screen_fini(ScreenPtr pScreen);
+void drmmode_copy_fb(ScrnInfoPtr pScrn);
+
+#define exchange(a, b) {     \
+		typeof(a) tmp = a;   \
+		a = b;               \
+		b = tmp;             \
+	}
 
 /**
  * This controls whether debug statements (and function "trace" enter/exit)

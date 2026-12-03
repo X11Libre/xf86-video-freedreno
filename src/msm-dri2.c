@@ -24,6 +24,7 @@
 
 #include "msm.h"
 
+#include "xf86drm.h"
 #include "xf86drmMode.h"
 #include "dri2.h"
 
@@ -177,7 +178,7 @@ canflip(DrawablePtr pDraw)
 static inline Bool
 exchangebufs(DrawablePtr pDraw, DRI2BufferPtr a, DRI2BufferPtr b)
 {
-	msm_pixmap_exchange(draw2pix(dri2draw(pDraw, a)),
+	glamor_egl_exchange_buffers(draw2pix(dri2draw(pDraw, a)),
 			draw2pix(dri2draw(pDraw, b)));
 	exchange(a->name, b->name);
 	return TRUE;
@@ -188,8 +189,7 @@ createpix(DrawablePtr pDraw)
 {
 	ScreenPtr pScreen = pDraw->pScreen;
 	return pScreen->CreatePixmap(pScreen,
-			pDraw->width, pDraw->height, pDraw->depth,
-			CREATE_PIXMAP_USAGE_DRI2);
+			pDraw->width, pDraw->height, pDraw->depth, 0);
 }
 
 /**
@@ -203,7 +203,9 @@ MSMDRI2CreateBuffer(DrawablePtr pDraw, unsigned int attachment,
 	ScrnInfoPtr pScrn = xf86ScreenToScrn(pScreen);
 	MSMDRI2BufferPtr buf = calloc(1, sizeof(*buf));
 	PixmapPtr pPixmap;
-	int ret;
+	CARD16 pitch;
+	CARD32 size;
+	int name;
 
 	DEBUG_MSG("pDraw=%p, attachment=%d, format=%08x",
 			pDraw, attachment, format);
@@ -217,6 +219,10 @@ MSMDRI2CreateBuffer(DrawablePtr pDraw, unsigned int attachment,
 		pPixmap->refcnt++;
 	} else {
 		pPixmap = createpix(pDraw);
+		if (!pPixmap) {
+			free(buf);
+			return NULL;
+		}
 	}
 
 	DRIBUF(buf)->attachment = attachment;
@@ -225,13 +231,14 @@ MSMDRI2CreateBuffer(DrawablePtr pDraw, unsigned int attachment,
 	buf->refcnt = 1;
 	buf->pPixmap = pPixmap;
 
-	ret = msm_get_pixmap_name(pPixmap, &DRIBUF(buf)->name,
-			&DRIBUF(buf)->pitch);
-	if (ret) {
-		ERROR_MSG("could not get buffer name: %d", ret);
+	name = glamor_name_from_pixmap(pPixmap, &pitch, &size);
+	if (name == -1) {
+		ERROR_MSG("could not get buffer name");
 		MSMDRI2DestroyBuffer(pDraw, DRIBUF(buf));
 		return NULL;
 	}
+	DRIBUF(buf)->name = name;
+	DRIBUF(buf)->pitch = pitch;
 
 	return DRIBUF(buf);
 }
@@ -292,18 +299,6 @@ MSMDRI2CopyRegion(DrawablePtr pDraw, RegionPtr pRegion,
 	DEBUG_MSG("pDraw=%p, pDstBuffer=%p (%p), pSrcBuffer=%p (%p)",
 			pDraw, pDstBuffer, pSrcDraw, pSrcBuffer, pDstDraw);
 
-	/* hack.. since we don't have proper fencing / kernel synchronization
-	 * we can get in a scenario where we get many frames ahead of the gpu,
-	 * with queued up cmd sequence like: render -> blit -> render -> blit ..
-	 * This hack makes sure the previous blit has completed.
-	 */
-	{
-	MSMPtr pMsm = MSMPTR(pScrn);
-	MSMDRI2BufferPtr buf = MSMBUF(pDstBuffer);
-	pMsm->pExa->PrepareAccess(buf->pPixmap, 0);
-	pMsm->pExa->FinishAccess(buf->pPixmap, 0);
-	}
-
 	pGC = GetScratchGC(pDstDraw->depth, pScreen);
 	if (!pGC) {
 		return;
@@ -326,8 +321,6 @@ MSMDRI2CopyRegion(DrawablePtr pDraw, RegionPtr pRegion,
 			0, 0, pDraw->width, pDraw->height, 0, 0);
 
 	FreeScratchGC(pGC);
-
-	MSMFlushAccel(pScreen);
 }
 
 /**

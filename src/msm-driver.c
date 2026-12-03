@@ -89,7 +89,7 @@ MSMShadowWindow(ScreenPtr pScreen, CARD32 row, CARD32 offset, int mode,
 		CARD32 *size, void *closure)
 {
 	MSMPtr pMsm = MSMPTR_FROM_SCREEN(pScreen);
-	struct msm_dumb_bo *scanout = pMsm->scanout;
+	struct msm_dumb_bo *scanout = pMsm->scanout.dumb;
 
 	*size = scanout->pitch;
 
@@ -150,6 +150,29 @@ MSMInitDRM(ScrnInfoPtr pScrn)
 	pMsm->deviceName = drmGetDeviceNameFromFd(pMsm->drmFD);
 
 	return TRUE;
+}
+
+static void
+MSMTryGlamor(ScrnInfoPtr pScrn)
+{
+	MSMPtr pMsm = MSMPTR(pScrn);
+
+	if (pScrn->bitsPerPixel != 32) {
+		INFO_MSG("glamor needs a 32bpp framebuffer");
+		return;
+	}
+
+	if (!xf86LoadSubModule(pScrn, GLAMOR_EGL_MODULE_NAME)) {
+		ERROR_MSG("Failed to load the glamor module");
+		return;
+	}
+
+	if (!glamor_egl_init(pScrn, pMsm->drmFD)) {
+		INFO_MSG("glamor initialization failed");
+		return;
+	}
+
+	pMsm->glamor = TRUE;
 }
 
 /* This is the main initialization function for the screen */
@@ -244,6 +267,10 @@ MSMPreInit(ScrnInfoPtr pScrn, int flags)
 	INFO_MSG("  HWCursor:    %d", pMsm->HWCursor);
 	INFO_MSG("  Debug:       %d", msmDebug);
 
+	if (!pMsm->NoAccel)
+		MSMTryGlamor(pScrn);
+	INFO_MSG("Acceleration: %s", pMsm->glamor ? "glamor" : "none (shadow fb)");
+
 	xf86PrintModes(pScrn);
 
 	/* FIXME:  We will probably need to be more exact when setting
@@ -291,10 +318,23 @@ MSMCreateScreenResources(ScreenPtr pScreen)
 		return FALSE;
 	pScreen->CreateScreenResources = MSMCreateScreenResources;
 
+	if (pMsm->glamor) {
+		PixmapPtr ppix = pScreen->GetScreenPixmap(pScreen);
+
+		if (!glamor_egl_create_textured_pixmap_from_gbm_bo(ppix,
+				pMsm->scanout.gbm, FALSE)) {
+			ERROR_MSG("Failed to attach the front buffer to glamor");
+			return FALSE;
+		}
+
+		drmmode_copy_fb(pScrn);
+	}
+
 	if (!MSMEnterVT(NULL))
 		return FALSE;
 
-	if (!shadowAdd(pScreen, pScreen->GetScreenPixmap(pScreen),
+	if (!pMsm->glamor &&
+			!shadowAdd(pScreen, pScreen->GetScreenPixmap(pScreen),
 			shadowUpdatePacked, MSMShadowWindow, 0, NULL)) {
 		ERROR_MSG("shadowAdd failed");
 		return FALSE;
@@ -311,7 +351,13 @@ MSMCloseScreen(ScreenPtr pScreen)
 
 	DEBUG_MSG("close screen");
 
-	shadowRemove(pScreen, pScreen->GetScreenPixmap(pScreen));
+	if (pMsm->dri) {
+		MSMDRI2CloseScreen(pScreen);
+		pMsm->dri = FALSE;
+	}
+
+	if (!pMsm->glamor)
+		shadowRemove(pScreen, pScreen->GetScreenPixmap(pScreen));
 
 	if (pScrn->vtSema) {
 		MSMLeaveVT(NULL);
@@ -322,12 +368,10 @@ MSMCloseScreen(ScreenPtr pScreen)
 	if (!(*pScreen->CloseScreen)(pScreen))
 		return FALSE;
 
-	/* the screen pixmap points into the shadow fb until here */
+	/* the screen pixmap uses the scanout bo or shadow fb until here */
 	drmmode_screen_fini(pScreen);
 
 	return TRUE;
-
-	return (*pScreen->CloseScreen)(pScreen);
 }
 
 static Bool
@@ -357,14 +401,24 @@ MSMScreenInit(ScreenPtr pScreen, int argc, char **argv)
 
 	/* Set up the X drawing area */
 
+	if (pMsm->glamor) {
+		pMsm->gbm = glamor_egl_get_gbm_device(pScreen);
+		if (!pMsm->gbm) {
+			ERROR_MSG("glamor has no GBM device");
+			return FALSE;
+		}
+	}
+
 	if (!drmmode_screen_init(pScreen)) {
 		ERROR_MSG("drmmode_screen_init failed");
 		return FALSE;
 	}
 
 	xf86LoadSubModule(pScrn, "fb");
-	xf86LoadSubModule(pScrn, "shadow");
+	if (!pMsm->glamor)
+		xf86LoadSubModule(pScrn, "shadow");
 
+	/* with glamor the pixels are attached in CreateScreenResources */
 	if (!fbScreenInit(pScreen, pMsm->shadow_fb,
 			pScrn->virtualX, pScrn->virtualY,
 			pScrn->xDpi, pScrn->yDpi,
@@ -402,7 +456,16 @@ MSMScreenInit(ScreenPtr pScreen, int argc, char **argv)
 	/* Set up the backing store */
 	xf86SetBackingStore(pScreen);
 
-	if (!shadowSetup(pScreen)) {
+	if (pMsm->glamor) {
+		if (!glamor_init(pScreen, GLAMOR_USE_EGL_SCREEN)) {
+			ERROR_MSG("glamor_init failed");
+			return FALSE;
+		}
+
+		pMsm->dri = MSMDRI2ScreenInit(pScreen);
+		if (!pMsm->dri)
+			ERROR_MSG("DRI2 initialization failed");
+	} else if (!shadowSetup(pScreen)) {
 		ERROR_MSG("shadowSetup failed");
 		return FALSE;
 	}

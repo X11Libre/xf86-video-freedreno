@@ -61,6 +61,15 @@ AC_ARG_WITH(xorg-module-dir,
 # Checks for pkg-config packages
 PKG_CHECK_MODULES(XORG, [libdrm >= 2.4.104 xorg-server >= 25.0.0 xproto libudev $REQUIRED_MODULES])
 PKG_CHECK_MODULES(XEXT, [xextproto >= 7.1])
+PKG_CHECK_MODULES(GBM, [gbm])
+
+# glamor does the 2D acceleration; the server must be built with it
+save_CPPFLAGS="$CPPFLAGS"
+CPPFLAGS="$CPPFLAGS $XORG_CFLAGS"
+AC_CHECK_HEADER([glamor.h], [],
+	[AC_MSG_ERROR([glamor.h not found; the X server must be built with glamor])],
+	[#include "xorg-server.h"])
+CPPFLAGS="$save_CPPFLAGS"
 
 PKG_CHECK_MODULES(LIBUDEV, [libudev], [LIBUDEV=yes], [LIBUDEV=no])
 if test "x$LIBUDEV" = xyes; then

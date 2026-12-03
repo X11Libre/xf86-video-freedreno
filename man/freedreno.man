@@ -33,7 +33,8 @@ Enable debug logging.
 Default: Disabled
 .TP
 .BI "Option \*qNoAccel\*q \*q" boolean \*q
-Disable hw acceleration.
+Disable glamor acceleration and DRI2, and draw through a shadow framebuffer.
+The driver also does this when glamor cannot start.
 .IP
 Default: Disabled
 .TP
