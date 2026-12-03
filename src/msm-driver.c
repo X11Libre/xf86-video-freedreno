@@ -330,7 +330,7 @@ MSMCreateScreenResources(ScreenPtr pScreen)
 		drmmode_copy_fb(pScrn);
 	}
 
-	if (!MSMEnterVT(NULL))
+	if (!MSMEnterVT(pScrn))
 		return FALSE;
 
 	if (!pMsm->glamor &&
@@ -360,7 +360,7 @@ MSMCloseScreen(ScreenPtr pScreen)
 		shadowRemove(pScreen, pScreen->GetScreenPixmap(pScreen));
 
 	if (pScrn->vtSema) {
-		MSMLeaveVT(NULL);
+		MSMLeaveVT(pScrn);
 		pScrn->vtSema = FALSE;
 	}
 
