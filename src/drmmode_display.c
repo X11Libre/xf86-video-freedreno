@@ -1309,6 +1309,9 @@ drmmode_page_flip(DrawablePtr draw, PixmapPtr back, void *priv)
 	flipdata->event_data = priv;
 	flipdata->drmmode = mode;
 
+	/* Will release old fb after all crtc's completed flip. */
+	flipdata->old_fb_id = old_fb_id;
+
 	for (i = 0; i < config->num_crtc; i++) {
 		crtc = config->crtc[i]->driver_private;
 
@@ -1318,15 +1321,11 @@ drmmode_page_flip(DrawablePtr draw, PixmapPtr back, void *priv)
 		if (ref_crtc_hw_id == 0)
 			ref_crtc_hw_id = (1 << i);
 
-		flipdata->flip_count++;
-
 		flipcarrier = calloc(1, sizeof(drmmode_flipevtcarrier_rec));
 		if (!flipcarrier) {
 			xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
 					"flip queue: carrier alloc failed.\n");
-			if (emitted == 0)
-				free(flipdata);
-			goto error_undo;
+			goto error_flip;
 		}
 
 		/* Only the reference crtc will finally deliver its page flip
@@ -1341,19 +1340,31 @@ drmmode_page_flip(DrawablePtr draw, PixmapPtr back, void *priv)
 		if (ret) {
 			xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
 					"flip queue failed: %s\n", strerror(errno));
-
 			free(flipcarrier);
-			if (emitted == 0)
-				free(flipdata);
-			goto error_undo;
+			goto error_flip;
 		}
 
+		flipdata->flip_count++;
 		emitted++;
 	}
 
-	/* Will release old fb after all crtc's completed flip. */
-	flipdata->old_fb_id = old_fb_id;
+	if (emitted == 0) {
+		free(flipdata);
+		goto error_undo;
+	}
 
+	return TRUE;
+
+error_flip:
+	if (emitted == 0) {
+		free(flipdata);
+		goto error_undo;
+	}
+
+	/* The queued flips complete the swap; a CRTC that did not flip
+	 * still shows the old fb, so keep it.
+	 */
+	flipdata->old_fb_id = 0;
 	return TRUE;
 
 error_undo:
